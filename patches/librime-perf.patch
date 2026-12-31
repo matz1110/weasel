@@ -1,0 +1,238 @@
+diff --git a/src/rime/algo/syllabifier.cc b/src/rime/algo/syllabifier.cc
+index 24afefb..8caebff 100644
+--- a/src/rime/algo/syllabifier.cc
++++ b/src/rime/algo/syllabifier.cc
+@@ -61,7 +61,9 @@ int Syllabifier::BuildSyllableGraph(const string& input,
+ 
+     // see where we can go by advancing a syllable
+     matches.clear();
+-    set<SyllableId> exact_match_syllables;
++    // matches is tiny; a vector + linear find avoids a red-black tree
++    // node allocation per exact match when the corrector is enabled.
++    vector<SyllableId> exact_match_syllables;
+     std::string_view current_input(input.data() + begin_pos,
+                                    input.length() - begin_pos);
+     if (canonicalizer_) {
+@@ -84,7 +86,7 @@ int Syllabifier::BuildSyllableGraph(const string& input,
+     }
+     if (corrector_) {
+       for (auto& m : matches) {
+-        exact_match_syllables.insert(m.value);
++        exact_match_syllables.push_back(m.value);
+       }
+       Corrections corrections;
+       corrector_->ToleranceSearch(prism, string{current_input}, &corrections,
+@@ -130,8 +132,10 @@ int Syllabifier::BuildSyllableGraph(const string& input,
+             props.end_pos = end_pos;
+             // add a syllable with properties to the edge's
+             // spelling-to-syllable map
+-            if (corrector_ && exact_match_syllables.find(m.value) ==
+-                                  exact_match_syllables.end()) {
++            if (corrector_ &&
++                std::find(exact_match_syllables.begin(),
++                          exact_match_syllables.end(),
++                          m.value) == exact_match_syllables.end()) {
+               props.is_correction = true;
+               props.credibility = kCorrectionCredibility;
+             }
+diff --git a/src/rime/dict/dictionary.cc b/src/rime/dict/dictionary.cc
+index 51c97f5..f110ce5 100644
+--- a/src/rime/dict/dictionary.cc
++++ b/src/rime/dict/dictionary.cc
+@@ -179,6 +179,12 @@ void DictEntryIterator::AddChunk(dictionary::Chunk&& chunk) {
+   query_result_->is_heap = false;
+ }
+ 
++void DictEntryIterator::ReserveChunks(size_t n) {
++  const size_t needed = query_result_->chunks.size() + n;
++  if (query_result_->chunks.capacity() < needed)
++    query_result_->chunks.reserve(needed);
++}
++
+ void DictEntryIterator::Sort() {
+   if (query_result_->is_heap)
+     return;
+@@ -393,6 +399,9 @@ size_t Dictionary::LookupWords(DictEntryIterator* result,
+     }
+   }
+   DLOG(INFO) << "found " << keys.size() << " matching keys thru the prism.";
++  // At least one chunk per key per table is expected; reserving up front
++  // avoids chunk-vector growth moves (each move copies a Code).
++  result->ReserveChunks(keys.size() * tables_.size());
+   size_t code_length(str_code.length());
+   for (auto& match : keys) {
+     SpellingAccessor accessor(prism_->QuerySpelling(match.value));
+diff --git a/src/rime/dict/dictionary.h b/src/rime/dict/dictionary.h
+index 250a48a..2ce8b6e 100644
+--- a/src/rime/dict/dictionary.h
++++ b/src/rime/dict/dictionary.h
+@@ -34,6 +34,9 @@ class RIME_DLL DictEntryIterator : public DictEntryFilterBinder {
+   DictEntryIterator& operator=(DictEntryIterator&& other) = default;
+ 
+   void AddChunk(dictionary::Chunk&& chunk);
++  // Reserve room for at least n chunks so AddChunk does not repeatedly
++  // reallocate (and move) the chunk vector during a lookup.
++  void ReserveChunks(size_t n);
+   void Sort();
+   void AddFilter(DictEntryFilter filter) override;
+   an<DictEntry> Peek();
+diff --git a/src/rime/dict/prism.cc b/src/rime/dict/prism.cc
+index a479e7b..0ed3169 100644
+--- a/src/rime/dict/prism.cc
++++ b/src/rime/dict/prism.cc
+@@ -9,7 +9,6 @@
+ #include <cfloat>
+ #include <cstdlib>
+ #include <cstring>
+-#include <queue>
+ 
+ #include <rime/algo/algebra.h>
+ #include <rime/dict/prism.h>
+@@ -318,6 +317,8 @@ void Prism::ExpandSearch(std::string_view key,
+   if (!result)
+     return;
+   result->clear();
++  if (limit)
++    result->reserve(limit);
+   size_t count = 0;
+   size_t node_pos = 0;
+   size_t key_pos = 0;
+@@ -333,11 +334,13 @@ void Prism::ExpandSearch(std::string_view key,
+   }
+   const char* alphabet =
+       (format_ > 1.0 - DBL_EPSILON) ? metadata_->alphabet : kDefaultAlphabet;
+-  std::queue<node_t> q;
+-  q.emplace(node_pos, key_pos);
+-  while (!q.empty()) {
+-    const node_t node = q.front();
+-    q.pop();
++  // BFS queue in a single vector allocation instead of std::queue's
++  // deque chunks; visit order is identical.
++  vector<node_t> q;
++  q.reserve(64);
++  q.emplace_back(node_pos, key_pos);
++  for (size_t head = 0; head < q.size(); ++head) {
++    const node_t node = q[head];
+     for (const char* c = alphabet; *c; ++c) {
+       size_t next_node_pos = node.node_pos;
+       size_t next_key_pos = 0;
+@@ -345,7 +348,7 @@ void Prism::ExpandSearch(std::string_view key,
+       if (ret <= -2)
+         continue;
+       const size_t matched_length = node.key_length + next_key_pos;
+-      q.emplace(next_node_pos, matched_length);
++      q.emplace_back(next_node_pos, matched_length);
+       if (ret >= 0) {
+         result->push_back(Match{ret, matched_length});
+         if (limit && ++count >= limit)
+diff --git a/src/rime/dict/table.cc b/src/rime/dict/table.cc
+index ebd6b46..0876dfa 100644
+--- a/src/rime/dict/table.cc
++++ b/src/rime/dict/table.cc
+@@ -9,7 +9,6 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <memory>
+-#include <queue>
+ #include <utility>
+ 
+ #include <rime/algo/syllabifier.h>
+@@ -666,13 +665,16 @@ bool Table::Query(const SyllableGraph& syll_graph,
+   if (!result || !index_ || start_pos >= syll_graph.interpreted_length)
+     return false;
+   result->clear();
+-  std::queue<pair<size_t, TableQuery>> q;
+-  TableQuery initial_state(index_);
+-  q.push({start_pos, initial_state});
+-  while (!q.empty()) {
+-    size_t current_pos = q.front().first;
+-    TableQuery query(q.front().second);
+-    q.pop();
++  // BFS queue in one vector allocation (std::queue's deque allocates a
++  // chunk per handful of branches); visit order is identical.  The head
++  // index only moves forward, so queued states are never invalidated
++  // for the reader even when the vector grows.
++  vector<pair<size_t, TableQuery>> q;
++  q.reserve(16);
++  q.emplace_back(start_pos, TableQuery(index_));
++  for (size_t head = 0; head < q.size(); ++head) {
++    size_t current_pos = q[head].first;
++    TableQuery query(q[head].second);
+     auto index = syll_graph.indices.find(current_pos);
+     if (index == syll_graph.indices.end()) {
+       continue;
+@@ -680,7 +682,7 @@ bool Table::Query(const SyllableGraph& syll_graph,
+     if (query.level() == Code::kIndexCodeMaxLength) {
+       TableAccessor accessor(query.Access(-1));
+       if (!accessor.exhausted()) {
+-        (*result)[current_pos].push_back(accessor);
++        (*result)[current_pos].push_back(std::move(accessor));
+       }
+       continue;
+     }
+@@ -707,12 +709,12 @@ bool Table::Query(const SyllableGraph& syll_graph,
+         TableAccessor accessor =
+             query.Access(syll_id, next_credibility, delta_quality_len);
+         if (!accessor.exhausted()) {
+-          (*result)[end_pos].push_back(accessor);
++          (*result)[end_pos].push_back(std::move(accessor));
+         }
+         if (end_pos < syll_graph.interpreted_length &&
+             query.Advance(syll_id, next_credibility, delta_quality_len,
+                           current_pos)) {
+-          q.push({end_pos, query});
++          q.emplace_back(end_pos, query);
+           query.Backdate();
+         }
+       }
+diff --git a/src/rime/dict/vocabulary.h b/src/rime/dict/vocabulary.h
+index e320470..1a13a49 100644
+--- a/src/rime/dict/vocabulary.h
++++ b/src/rime/dict/vocabulary.h
+@@ -11,6 +11,8 @@
+ #include <stdint.h>
+ #include <string_view>
+ 
++#include <boost/container/small_vector.hpp>
++
+ #include <rime/common.h>
+ #include <rime_api.h>
+ 
+@@ -20,11 +22,19 @@ using Syllabary = set<string>;
+ 
+ using SyllableId = int32_t;
+ 
+-class Code : public vector<SyllableId> {
++// Most codes are short: a table index code has at most
++// kIndexCodeMaxLength syllables and most dictionary entries have only a
++// few.  Keeping up to 8 syllable ids inline avoids a heap allocation for
++// every TableAccessor / Chunk / DictEntry copy on the lookup hot path;
++// longer codes (e.g. a committed sentence) spill to the heap as before.
++// NOTE: this changes the size/layout of Code, so C++ plugins using it
++// must be recompiled against the patched headers.
++class Code : public boost::container::small_vector<SyllableId, 8> {
+  public:
++  using Base = boost::container::small_vector<SyllableId, 8>;
+   Code() = default;
+-  Code(const Code::const_iterator& begin, const Code::const_iterator& end)
+-      : vector<SyllableId>(begin, end) {}
++  template <class Iterator>
++  Code(Iterator begin, Iterator end) : Base(begin, end) {}
+ 
+   static constexpr size_t kIndexCodeMaxLength = 3;
+ 
+diff --git a/src/rime/gear/uniquifier.cc b/src/rime/gear/uniquifier.cc
+index eea8e20..1c5744b 100644
+--- a/src/rime/gear/uniquifier.cc
++++ b/src/rime/gear/uniquifier.cc
+@@ -33,8 +33,9 @@ bool UniquifiedTranslation::Next() {
+ static CandidateList::iterator find_text_match(const an<Candidate>& target,
+                                                CandidateList::iterator begin,
+                                                CandidateList::iterator end) {
++  const string& target_text = target->text();
+   for (auto iter = begin; iter != end; ++iter) {
+-    if ((*iter)->text() == target->text()) {
++    if ((*iter)->text() == target_text) {
+       return iter;
+     }
+   }
