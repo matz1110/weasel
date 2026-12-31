@@ -164,6 +164,6 @@ jobs:
           name: weasel-perf-installer-${{ env.git_ref_name }}
           if-no-files-found: error
           path: |
-            ./output/archives/weasel*-installer.exe
+            ./output/archives/weasel*.exe
             ./output/archives/debug_symbols.7z
             ./output/archives/source-info
