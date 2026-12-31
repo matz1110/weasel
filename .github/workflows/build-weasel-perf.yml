@@ -1,0 +1,169 @@
+# 小狼毫 + librime perf patch 編譯 workflow
+# 放在 fork 的 rime/weasel 倉庫：.github/workflows/build-weasel-perf.yml
+# 與 patches/librime-perf.patch 一起 commit 後，到 Actions 手動 Run workflow。
+#
+# 做法（對照上游 weasel ci.yml，2026-12-31 查證）：
+# - windows-2022 runner、Boost 1.84、WinSparkle 0.9.2 bundled patch 同上游。
+# - 差異：不用 get-rime.ps1 下載預編譯 librime，改把 librime submodule
+#   升到 patch 基底 commit、套 perf patch、裝官方三外掛（lua/octagram/
+#   predict，洋蔥注音需要 lua），再用 build.bat rime 自建 x64+Win32 引擎。
+# - 不建 ARM/ARM64（Yan 的 Win11 為 x64）；安裝檔含 x64+Win32 元件同官方。
+name: Build Weasel (librime perf patch)
+
+on:
+  workflow_dispatch:
+    inputs:
+      librime_commit:
+        description: 'librime commit（perf patch 基底，勿任意更改）'
+        required: true
+        default: '6aaed2d2fc11e6fc39c496a8650ffe25d0d5563a'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      boost_version: 1.84.0
+      BOOST_ROOT: ${{ github.workspace }}\deps\boost_1_84_0
+      SDKVER: 10.0.19041.0
+      LIBRIME_COMMIT: ${{ inputs.librime_commit }}
+      RIME_PLUGINS: hchunhui/librime-lua lotem/librime-octagram rime/librime-predict
+    steps:
+      - name: Checkout weasel fork (with submodules)
+        uses: actions/checkout@v5
+        with:
+          submodules: true
+          fetch-depth: 0
+
+      - name: Configure build environment
+        shell: bash
+        run: |
+          cp env.vs2022.bat env.bat
+          echo "git_ref_name=$(git describe --always)" >> "$GITHUB_ENV"
+
+      - name: Upgrade librime submodule and apply perf patch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git -C librime fetch origin $env:LIBRIME_COMMIT
+          if ($LASTEXITCODE -ne 0) { git -C librime fetch origin }
+          git -C librime checkout $env:LIBRIME_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw "librime checkout failed" }
+          git -C librime submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { throw "librime deps submodule failed" }
+          git -C librime apply --check ../patches/librime-perf.patch
+          if ($LASTEXITCODE -ne 0) { throw "perf patch does not apply to this librime commit" }
+          git -C librime apply ../patches/librime-perf.patch
+          git -C librime diff --stat
+
+      - name: Install librime plugins (lua / octagram / predict)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location librime
+          .\action-install-plugins-windows.bat
+          if ($LASTEXITCODE -ne 0) { throw "plugin install failed" }
+          Pop-Location
+
+      - name: Cache Boost
+        id: cache-boost
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.BOOST_ROOT }}
+          key: ${{ runner.os }}-boost-${{ env.boost_version }}
+
+      - name: Install Boost
+        if: steps.cache-boost.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          ./install_boost.bat
+          ./build.bat boost
+
+      - uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: x64
+          sdk: ${{ env.SDKVER }}
+
+      # bundled winsparkle v0.9.2，同上游 ci.yml
+      - name: Cache bundled WinSparkle
+        id: cache-winsparkle
+        uses: actions/cache@v5
+        with:
+          path: |
+            ${{ github.workspace }}\winsparkle\x64\Release\WinSparkle.dll
+            ${{ github.workspace }}\winsparkle\x64\Release\WinSparkle.lib
+            ${{ github.workspace }}\winsparkle\Release\WinSparkle.dll
+            ${{ github.workspace }}\winsparkle\Release\WinSparkle.lib
+          key: ${{ runner.os }}-winsparkle-v0.9.2-bundled
+
+      - name: Build bundled WinSparkle
+        if: steps.cache-winsparkle.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path winsparkle) { Remove-Item -Recurse -Force winsparkle }
+          git clone https://github.com/vslavik/winsparkle.git -b v0.9.2 --depth 1
+          cd winsparkle
+          git submodule update --init --recursive
+          copy ..\bundled_winsparkle.patch .
+          git apply bundled_winsparkle.patch
+          nuget restore
+          msbuild -m -t:Build -p:Configuration=Release -p:Platform=x64 WinSparkle.sln
+          if ($LASTEXITCODE -ne 0) { throw "WinSparkle x64 build failed" }
+          msbuild -m -t:Build -p:Configuration=Release -p:Platform=Win32 WinSparkle.sln
+          if ($LASTEXITCODE -ne 0) { throw "WinSparkle Win32 build failed" }
+
+      - name: Install WinSparkle files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          copy .\winsparkle\x64\Release\WinSparkle.dll .\output\
+          copy .\winsparkle\x64\Release\WinSparkle.lib .\lib64\
+          copy .\winsparkle\Release\WinSparkle.dll .\output\Win32\
+          copy .\winsparkle\Release\WinSparkle.lib .\lib\
+
+      # 自建 librime（x64 + Win32，含 perf patch 與三外掛），
+      # build.bat 會把 rime.dll/rime.lib/標頭複製到 output/lib64/lib/include，
+      # 取代官方 get-rime.ps1 下載預編譯版那一步。
+      - name: Build librime (perf patch) + data + installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\build.bat rime data installer
+          if ($LASTEXITCODE -ne 0) { throw "build.bat rime data installer failed" }
+          Get-ChildItem .\output\archives\weasel*-installer.exe |
+            ForEach-Object { Get-FileHash $_.FullName -Algorithm SHA256 }
+
+      - name: Compress debug symbols
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          output\7z.exe a -t7z "./output/archives/debug_symbols.7z" "output/*.pdb" -r
+
+      # GPL-3.0：散布安裝檔須附對應原始碼；把 patch 與版本資訊一併打包。
+      - name: Collect source provenance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force .\output\archives\source-info | Out-Null
+          Copy-Item .\patches\librime-perf.patch .\output\archives\source-info\
+          Copy-Item .\patches\LICENSE-librime-BSD.txt .\output\archives\source-info\
+          @(
+            "weasel fork commit: $(git rev-parse HEAD)"
+            "librime commit: $env:LIBRIME_COMMIT (+ patches/librime-perf.patch)"
+            "rime plugins: $env:RIME_PLUGINS"
+            "boost: $env:boost_version"
+          ) | Set-Content .\output\archives\source-info\VERSIONS.txt
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: weasel-perf-installer-${{ env.git_ref_name }}
+          if-no-files-found: error
+          path: |
+            .\output\archives\weasel*-installer.exe
+            .\output\archives\debug_symbols.7z
+            .\output\archives\source-info
