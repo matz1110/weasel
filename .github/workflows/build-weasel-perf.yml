@@ -134,7 +134,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           .\build.bat rime data installer
           if ($LASTEXITCODE -ne 0) { throw "build.bat rime data installer failed" }
-          Get-ChildItem .\output\archives\weasel*-installer.exe |
+          Get-ChildItem ./output/archives/weasel*-installer.exe |
             ForEach-Object { Get-FileHash $_.FullName -Algorithm SHA256 }
 
       - name: Compress debug symbols
@@ -148,15 +148,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force .\output\archives\source-info | Out-Null
-          Copy-Item .\patches\librime-perf.patch .\output\archives\source-info\
-          Copy-Item .\patches\LICENSE-librime-BSD.txt .\output\archives\source-info\
+          New-Item -ItemType Directory -Force ./output/archives/source-info | Out-Null
+          Copy-Item .\patches\librime-perf.patch ./output/archives/source-info\
+          Copy-Item .\patches\LICENSE-librime-BSD.txt ./output/archives/source-info\
           @(
             "weasel fork commit: $(git rev-parse HEAD)"
             "librime commit: $env:LIBRIME_COMMIT (+ patches/librime-perf.patch)"
             "rime plugins: $env:RIME_PLUGINS"
             "boost: $env:boost_version"
-          ) | Set-Content .\output\archives\source-info\VERSIONS.txt
+          ) | Set-Content ./output/archives/source-info\VERSIONS.txt
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v6
@@ -164,6 +164,6 @@ jobs:
           name: weasel-perf-installer-${{ env.git_ref_name }}
           if-no-files-found: error
           path: |
-            .\output\archives\weasel*-installer.exe
-            .\output\archives\debug_symbols.7z
-            .\output\archives\source-info
+            ./output/archives/weasel*-installer.exe
+            ./output/archives/debug_symbols.7z
+            ./output/archives/source-info
