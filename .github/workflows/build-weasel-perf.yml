@@ -4,10 +4,11 @@
 #
 # 做法（對照上游 weasel ci.yml，2026-12-31 查證）：
 # - windows-2022 runner、Boost 1.84、WinSparkle 0.9.2 bundled patch 同上游。
-# - 差異：不用 get-rime.ps1 下載預編譯 librime，改把 librime submodule
+# - 差異：librime submodule
 #   升到 patch 基底 commit、套 perf patch、裝官方三外掛（lua/octagram/
 #   predict，洋蔥注音需要 lua），再用 build.bat rime 自建 x64+Win32 引擎。
-# - 不建 ARM/ARM64（Yan 的 Win11 為 x64）；安裝檔含 x64+Win32 元件同官方。
+# - 對齊上游 ci：get-rime -use dev → build.bat rime(perf覆寫x64/Win32) →
+#   build.bat data → build.bat arm64 installer；arm64 rime 為上游預編譯。
 name: Build Weasel (librime perf patch)
 
 on:
@@ -80,7 +81,7 @@ jobs:
         shell: bash
         run: |
           ./install_boost.bat
-          ./build.bat boost
+          ./build.bat boost arm64
 
       - uses: TheMrMilchmann/setup-msvc-dev@v4
         with:
@@ -125,18 +126,49 @@ jobs:
           copy .\winsparkle\Release\WinSparkle.dll .\output\Win32\
           copy .\winsparkle\Release\WinSparkle.lib .\lib\
 
-      # 自建 librime（x64 + Win32，含 perf patch 與三外掛），
-      # build.bat 會把 rime.dll/rime.lib/標頭複製到 output/lib64/lib/include，
-      # 取代官方 get-rime.ps1 下載預編譯版那一步。
-      - name: Build librime (perf patch) + data + installer
+      - name: Add msbuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      # 對齊上游 ci：先 get-rime 取得完整 dev 佈局（含 arm64 rime.dll/lib、
+      # 標頭與 output 結構）；之後自建 perf librime 覆寫 x64/Win32，
+      # arm64 維持上游預編譯（perf patch 只建 x64/Win32，Yan Win11 x64 用）。
+      # 順序不可反：get-rime 在 perf build 之後會覆蓋掉 patch 版 dll。
+      - name: Get Rime files (upstream layout incl. arm64)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          .\build.bat rime data installer
-          if ($LASTEXITCODE -ne 0) { throw "build.bat rime data installer failed" }
-          # 對齊上游 ci.yml：installer 產出在 output/archives/weasel*.exe
-          # (output/install.nsi OutFile archives\weasel-...-installer.exe)
-          Get-ChildItem ./output/archives -Recurse | Format-Table FullName, Length
+          .\get-rime.ps1 -use dev
+          if ($LASTEXITCODE -ne 0) { throw "get-rime.ps1 failed" }
+          Get-ChildItem ./output, ./lib, ./lib64 -ErrorAction SilentlyContinue | Format-Table FullName, Length
+
+      # 自建 librime（x64 + Win32，含 perf patch 與三外掛），
+      # build.bat 會把 rime.dll/rime.lib/標頭複製到 output/lib64/lib/include，
+      # 覆寫 get-rime 的 x64/Win32 預編譯版。
+      - name: Build librime (perf patch, overwrites x64/Win32)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\build.bat rime
+          if ($LASTEXITCODE -ne 0) { throw "build.bat rime failed" }
+          foreach ($f in @('./output/rime.dll','./output/Win32/rime.dll')) {
+            if (-not (Test-Path $f)) { throw "perf rime.dll missing: $f" }
+            Get-Item $f | Format-Table FullName, Length, LastWriteTime
+          }
+
+      - name: Build data
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\build.bat data
+          if ($LASTEXITCODE -ne 0) { throw "build.bat data failed" }
+
+      - name: Build Weasel (arm64 installer, as upstream ci)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\build.bat arm64 installer
+          if ($LASTEXITCODE -ne 0) { throw "build.bat arm64 installer failed" }
+          if (Test-Path ./output/archives) { Get-ChildItem ./output/archives -Recurse | Format-Table FullName, Length }
           $installers = @(Get-ChildItem ./output/archives/weasel*.exe -ErrorAction SilentlyContinue)
           if ($installers.Count -eq 0) { throw "installer not found: ./output/archives/weasel*.exe" }
           foreach ($f in $installers) {
