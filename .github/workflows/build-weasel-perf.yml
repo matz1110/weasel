@@ -134,14 +134,23 @@ jobs:
           $ErrorActionPreference = 'Stop'
           .\build.bat rime data installer
           if ($LASTEXITCODE -ne 0) { throw "build.bat rime data installer failed" }
-          Get-ChildItem ./output/archives/weasel*-installer.exe |
-            ForEach-Object { Get-FileHash $_.FullName -Algorithm SHA256 }
+          # 對齊上游 ci.yml：installer 產出在 output/archives/weasel*.exe
+          # (output/install.nsi OutFile archives\weasel-...-installer.exe)
+          Get-ChildItem ./output/archives -Recurse | Format-Table FullName, Length
+          $installers = @(Get-ChildItem ./output/archives/weasel*.exe -ErrorAction SilentlyContinue)
+          if ($installers.Count -eq 0) { throw "installer not found: ./output/archives/weasel*.exe" }
+          foreach ($f in $installers) {
+            if ($f.Length -lt 1MB) { throw "installer too small: $($f.FullName) $($f.Length) bytes" }
+            Get-FileHash $f.FullName -Algorithm SHA256
+          }
 
       - name: Compress debug symbols
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           output\7z.exe a -t7z "./output/archives/debug_symbols.7z" "output/*.pdb" -r
+          if ($LASTEXITCODE -ne 0) { throw "debug symbols compress failed" }
+          if (-not (Test-Path ./output/archives/debug_symbols.7z)) { throw "debug_symbols.7z not found" }
 
       # GPL-3.0：散布安裝檔須附對應原始碼；把 patch 與版本資訊一併打包。
       - name: Collect source provenance
@@ -158,6 +167,15 @@ jobs:
             "boost: $env:boost_version"
           ) | Set-Content ./output/archives/source-info\VERSIONS.txt
 
+      - name: Verify artifact contents
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installers = @(Get-ChildItem ./output/archives/weasel*.exe -ErrorAction SilentlyContinue)
+          if ($installers.Count -eq 0) { throw "no installer to upload in ./output/archives/" }
+          if (-not (Test-Path ./output/archives/debug_symbols.7z)) { throw "debug_symbols.7z missing before upload" }
+          $installers | Format-Table Name, Length
+
       - name: Upload installer artifact
         uses: actions/upload-artifact@v6
         with:
@@ -166,4 +184,4 @@ jobs:
           path: |
             ./output/archives/weasel*.exe
             ./output/archives/debug_symbols.7z
-            ./output/archives/source-info
+            ./output/archives/source-info/**
