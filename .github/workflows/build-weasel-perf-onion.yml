@@ -174,16 +174,12 @@ jobs:
           $src = "$env:TEMP\onion\rimefiles"
           $dst = ".\output\data"
           if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Force $dst | Out-Null }
-          $files = @('bopomo_onion.schema.yaml','bopomo_onion.extended.dict.yaml',
-            'bopomo_onion_symbols.yaml','bopomo_onion_phrase.txt',
-            'terra_pinyin_onion.dict.yaml','terra_pinyin_onion_add.dict.yaml',
-            'terra_pinyin_onion.extended.dict.yaml','terra_pinyin_onion.schema.yaml',
-            'mixin_bpmf.dict.yaml','cangjie5.schema.yaml','cangjie5.dict.yaml',
-            'essay-zh-hant-mc.txt')
-          foreach ($f in $files) {
-            if (-not (Test-Path "$src\$f")) { throw "onion file missing: $f" }
-            Copy-Item "$src\$f" "$dst\" -Force
+          # 修復缺檔：複製洋蔥全部檔案+lua/opencc，不挑清單
+          Get-ChildItem "$src\*.*" -File | Copy-Item -Destination "$dst\" -Force
+          foreach ($d in @('lua','opencc')) {
+            if (Test-Path "$src\$d") { Copy-Item "$src\$d" "$dst\" -Recurse -Force }
           }
+          if (-not (Test-Path "$dst\ocm_mixin_jp.dict.yaml")) { throw "ocm_mixin_jp missing" }
           Copy-Item "$env:TEMP\onion\README.md" "$dst\ONION_LICENSE_README.md" -Force
           $def = "$dst\default.yaml"
           if (Test-Path $def) {
